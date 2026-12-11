@@ -997,7 +997,15 @@ def attach_mail_module(app) -> None:
             index = _mail_admin_index()
             if not index.exists():
                 return JSONResponse(status_code=503, content={"code": 1, "msg": "Mail admin UI not built"})
-            return FileResponse(index, media_type="text/html")
+            return FileResponse(
+                index,
+                media_type="text/html",
+                headers={
+                    "Cache-Control": "no-store, no-cache, must-revalidate, max-age=0",
+                    "Pragma": "no-cache",
+                    "Expires": "0",
+                },
+            )
     else:
         logger.warning("Mail admin dist not found: %s", MAIL_WEB_DIST)
 

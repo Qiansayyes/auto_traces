@@ -2395,11 +2395,8 @@ const copyExternalShareLink = async (row: Email) => {
         }
 
         const index = mailList.value.findIndex(item => isSameEmailRow(item, row))
-        if (index >= 0) {
-            mailList.value[index] = {
-                ...mailList.value[index],
-                share_token: shareToken
-            }
+        if (index >= 0 && mailList.value[index]) {
+            mailList.value[index].share_token = shareToken
         }
 
         await copyText(shareUrl, '外链已复制')
