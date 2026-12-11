@@ -3,7 +3,7 @@ const { listTemplates, saveTemplate, deleteTemplate } = require('../services/Tem
 const database = require('../services/DatabaseService')
 const { refreshAccessToken } = require('../services/MailService')
 const logger = require('../utils/logger')
-const { addMailLinksToCollection } = require('../utils/mailLinks')
+const { addMailLinks, addMailLinksToCollection } = require('../utils/mailLinks')
 const { withOwnerOptions } = require('../utils/requestOwner')
 const { classifyTokenError } = require('../utils/tokenError')
 const { maybeNotifyAfterTokenCheck } = require('../services/MainNotifyService')
@@ -209,6 +209,149 @@ const mapWithConcurrency = async (items, concurrency, mapper) => {
 
   await Promise.all(workers)
   return results
+}
+
+const ownerFromAccount = (account, extra = {}) => ({
+  ...extra,
+  ownerUsername: account?.owner_username || '',
+})
+
+const buildPublicSharePath = (shareToken) => {
+  const token = String(shareToken || '').trim()
+  return `/api/public/mailbox/${encodeURIComponent(token)}`
+}
+
+const buildPublicShareUrl = (ctx, shareToken) => {
+  const path = buildPublicSharePath(shareToken)
+  const forwardedHost = String(ctx.get('x-forwarded-host') || ctx.get('x-original-host') || '').split(',')[0].trim()
+  const host = forwardedHost || String(ctx.request.host || '').trim()
+  const forwardedProto = String(ctx.get('x-forwarded-proto') || '').split(',')[0].trim()
+  const protocol = forwardedProto || ctx.request.protocol || 'http'
+  if (!host || /^(localhost|127\.0\.0\.1)(:|$)/i.test(host)) {
+    return path
+  }
+  return `${protocol}://${host}${path}`
+}
+
+const wantsHtmlResponse = (ctx, params = {}) => {
+  const format = String(params.format || params.view || '').trim().toLowerCase()
+  if (format === 'json' || format === 'raw') return false
+  if (format === 'html' || format === 'page') return true
+  const accept = String(ctx.get('accept') || '').toLowerCase()
+  return accept.includes('text/html') && !accept.includes('application/json')
+}
+
+const escapeHtmlText = (value = '') => String(value || '')
+  .replace(/&/g, '&amp;')
+  .replace(/</g, '&lt;')
+  .replace(/>/g, '&gt;')
+  .replace(/"/g, '&quot;')
+  .replace(/'/g, '&#39;')
+
+const renderPublicMailboxHtml = (payload = {}) => {
+  const code = payload.latestCode || '-'
+  const subject = payload.latestSubject || '-'
+  const from = payload.latestFrom || '-'
+  const date = payload.latestDate || '-'
+  const mailbox = payload.latestMailboxLabel || payload.latestMailbox || '-'
+  const link = payload.latestLink || ''
+  const email = payload.email || '-'
+  const error = payload.error || ''
+  return `<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>邮箱外链</title>
+  <style>
+    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: #f5f7fb; color: #1f2937; }
+    .wrap { max-width: 720px; margin: 40px auto; padding: 0 16px; }
+    .card { background: #fff; border-radius: 12px; padding: 24px; box-shadow: 0 8px 24px rgba(15, 23, 42, 0.08); }
+    h1 { margin: 0 0 8px; font-size: 22px; }
+    .muted { color: #6b7280; margin-bottom: 20px; }
+    .code { font-size: 36px; letter-spacing: 0.12em; font-weight: 700; margin: 12px 0 24px; }
+    .row { display: flex; gap: 12px; margin: 10px 0; }
+    .label { width: 72px; color: #6b7280; flex-shrink: 0; }
+    .value { word-break: break-word; }
+    .error { color: #b91c1c; margin-top: 16px; }
+    a { color: #2563eb; }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="card">
+      <h1>最新验证码 / 邮件</h1>
+      <div class="muted">${escapeHtmlText(email)}</div>
+      <div class="code">${escapeHtmlText(code)}</div>
+      <div class="row"><div class="label">主题</div><div class="value">${escapeHtmlText(subject)}</div></div>
+      <div class="row"><div class="label">发件人</div><div class="value">${escapeHtmlText(from)}</div></div>
+      <div class="row"><div class="label">时间</div><div class="value">${escapeHtmlText(date)}</div></div>
+      <div class="row"><div class="label">位置</div><div class="value">${escapeHtmlText(mailbox)}</div></div>
+      ${link ? `<div class="row"><div class="label">链接</div><div class="value"><a href="${escapeHtmlText(link)}" target="_blank" rel="noopener noreferrer">${escapeHtmlText(link)}</a></div></div>` : ''}
+      ${error ? `<div class="error">${escapeHtmlText(error)}</div>` : ''}
+    </div>
+  </div>
+</body>
+</html>`
+}
+
+const sortMailsByDateDesc = (emails = []) => [...emails].sort((a, b) => {
+  const left = new Date(b?.date || 0).getTime()
+  const right = new Date(a?.date || 0).getTime()
+  return left - right
+})
+
+const enrichPublicMails = (emails = []) => sortMailsByDateDesc(emails).map((mail) => {
+  const company = database.getSenderCompany(mail?.send || '')
+  const withLinks = addMailLinks({
+    ...mail,
+    senderCompanyIdentity: company.identity,
+    senderCompanyLabel: company.label,
+  })
+  const verification = database.extractVerificationCode(
+    withLinks.subject || '',
+    withLinks.text || '',
+    withLinks.html || '',
+    { company },
+  )
+  return {
+    ...withLinks,
+    verificationCode: verification.code || withLinks.verificationCode || '',
+    verificationSource: verification.source || withLinks.verificationSource || '',
+  }
+})
+
+const buildPublicMailboxPayload = ({ account, emails = [], errors = [], elapsedMs = 0 }) => {
+  const enriched = enrichPublicMails(emails)
+  const latestMail = enriched[0] || null
+  const latestWithCode = enriched.find((mail) => mail.verificationCode) || latestMail
+  const primaryLink = latestWithCode?.primaryLink || latestMail?.primaryLink || ''
+  return {
+    email: account.email,
+    latestCode: latestWithCode?.verificationCode || '',
+    verificationCode: latestWithCode?.verificationCode || '',
+    latestSubject: latestMail?.subject || '',
+    latestFrom: latestMail?.send || '',
+    latestDate: latestMail?.date || '',
+    latestMailbox: latestMail?.mailbox || '',
+    latestMailboxLabel: latestMail?.mailboxLabel || '',
+    latestLink: primaryLink,
+    latestLinkText: latestWithCode?.primaryLinkText || latestMail?.primaryLinkText || '',
+    previewText: String(latestMail?.text || '').slice(0, 500),
+    messageCount: enriched.length,
+    elapsedMs,
+    error: errors.length > 0 ? errors.join('; ') : '',
+    latestMail: latestMail ? {
+      subject: latestMail.subject || '',
+      send: latestMail.send || '',
+      date: latestMail.date || '',
+      mailbox: latestMail.mailbox || '',
+      mailboxLabel: latestMail.mailboxLabel || '',
+      verificationCode: latestMail.verificationCode || '',
+      primaryLink: latestMail.primaryLink || '',
+      text: String(latestMail.text || '').slice(0, 500),
+    } : null,
+  }
 }
 
 const controller = {
@@ -1074,6 +1217,162 @@ const controller = {
         matched: result.matched.map((mail) => sanitizeProjectMessage(mail, fullBody)),
         messages: result.messages.map((mail) => sanitizeProjectMessage(mail, fullBody)),
       }
+    }
+  },
+
+  async accounts_share_link(ctx) {
+    try {
+      const params = requestData(ctx)
+      const email = params.email || params.accountEmail
+      const account = database.ensureAccountShareToken(email, ownerCtx(ctx))
+      if (!account) {
+        ctx.throw(404, 'account not found')
+      }
+      const shareToken = account.share_token
+      const sharePath = buildPublicSharePath(shareToken)
+      ctx.body = {
+        code: '200',
+        data: {
+          email: account.email,
+          shareToken,
+          sharePath,
+          shareUrl: buildPublicShareUrl(ctx, shareToken),
+        },
+      }
+    } catch (err) {
+      if (err.status === 400) {
+        ctx.throw(400, err.message)
+      }
+      logger.error('Failed to ensure account share link', err)
+      ctx.throw(err.status || 500, err.message || 'Failed to ensure account share link')
+    }
+  },
+
+  async accounts_rotate_share_link(ctx) {
+    try {
+      const params = requestData(ctx)
+      const email = params.email || params.accountEmail
+      const account = database.rotateAccountShareToken(email, ownerCtx(ctx))
+      if (!account) {
+        ctx.throw(404, 'account not found')
+      }
+      const shareToken = account.share_token
+      const sharePath = buildPublicSharePath(shareToken)
+      ctx.body = {
+        code: '200',
+        data: {
+          email: account.email,
+          shareToken,
+          sharePath,
+          shareUrl: buildPublicShareUrl(ctx, shareToken),
+        },
+      }
+    } catch (err) {
+      if (err.status === 400) {
+        ctx.throw(400, err.message)
+      }
+      logger.error('Failed to rotate account share link', err)
+      ctx.throw(err.status || 500, err.message || 'Failed to rotate account share link')
+    }
+  },
+
+  async public_mailbox(ctx) {
+    const startedAt = Date.now()
+    const params = requestData(ctx)
+    const shareToken = ctx.params.shareToken || params.shareToken || params.token || params.t
+    const mailboxes = toMailboxList(params.mailboxes || params.mailbox || 'INBOX,Junk')
+    const requestedTop = Math.min(Math.max(resolveTop(params.top, 5) || 5, 1), 20)
+    const contentOptions = getContentOptions(params, 'preview')
+
+    const account = database.getAccountByShareToken(shareToken)
+    if (!account) {
+      ctx.status = 404
+      const errorPayload = {
+        code: '404',
+        error: 'share link not found',
+        data: null,
+      }
+      if (wantsHtmlResponse(ctx, params)) {
+        ctx.type = 'html'
+        ctx.body = renderPublicMailboxHtml({
+          email: '-',
+          latestCode: '-',
+          error: '分享链接无效或已失效',
+        })
+        return
+      }
+      ctx.body = errorPayload
+      return
+    }
+
+    if (!account.client_id || !account.refresh_token) {
+      ctx.status = 400
+      ctx.body = {
+        code: '400',
+        error: 'account missing client_id or refresh_token',
+      }
+      return
+    }
+
+    const mailboxResults = await Promise.all(mailboxes.map(async (mailbox) => {
+      try {
+        const data = await service.mail_new(
+          account.refresh_token,
+          account.client_id,
+          account.email,
+          mailbox,
+          params.socks5,
+          params.http,
+          requestedTop,
+          null,
+          contentOptions,
+        )
+        const emails = extractFetchedEmails(data).map((mail) => ({
+          ...mail,
+          mailbox,
+          mailboxLabel: mailbox === 'Junk' ? '垃圾箱' : (mailbox === 'INBOX' ? '收件箱' : mailbox),
+        }))
+        database.saveFetchedEmails(ownerFromAccount(account, {
+          accountEmail: account.email,
+          mailbox,
+          emails,
+          source: 'public_mailbox',
+          requestedTop,
+        }))
+        recordMailTokenSuccess({ state: { ownerUsername: account.owner_username } }, account.email)
+        return { mailbox, ok: true, emails }
+      } catch (err) {
+        recordMailTokenFailure({ state: { ownerUsername: account.owner_username } }, account.email, err)
+        database.recordFetchFailure({
+          accountEmail: account.email,
+          mailbox,
+          source: 'public_mailbox',
+          requestedTop,
+          error: err.message,
+        })
+        logger.error('Failed to fetch public mailbox', err)
+        return { mailbox, ok: false, error: err.message, emails: [] }
+      }
+    }))
+
+    const emails = mailboxResults.flatMap((item) => item.emails || [])
+    const errors = mailboxResults.filter((item) => !item.ok).map((item) => `${item.mailbox}: ${item.error}`)
+    const payload = buildPublicMailboxPayload({
+      account,
+      emails,
+      errors,
+      elapsedMs: Date.now() - startedAt,
+    })
+
+    if (wantsHtmlResponse(ctx, params)) {
+      ctx.type = 'html'
+      ctx.body = renderPublicMailboxHtml(payload)
+      return
+    }
+
+    ctx.body = {
+      code: '200',
+      data: payload,
     }
   },
 }

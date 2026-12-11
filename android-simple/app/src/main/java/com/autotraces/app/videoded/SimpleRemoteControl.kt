@@ -212,6 +212,18 @@ object SimpleRemoteControl {
                 ok("已请求自动登录 @$user")
             }
 
+            "confirm_logged_in", "confirm_current_logged_in" -> {
+                if (!ManualDeviceControl.ENABLED) return fail("not_manual_mode", "请先切到本机手动模式")
+                if (AppCoordinator.isManualSwitchBusy()) {
+                    return fail("switch_busy", "切号进行中，请稍候")
+                }
+                val user = AppCoordinator.manualConfirmCurrentAccountLoggedIn("PC 遥控确认当前账号已登陆")
+                    ?: return fail("username_required", "无当前账号可确认，请先切号/选择账号")
+                ok("已确认 @$user 已登陆：养号/发作品无需再点自动登录")
+                    .put("username", user)
+                    .put("firstLoginDone", true)
+            }
+
             "start_growth" -> {
                 val gate = guardManualTask()
                 if (gate != null) return gate
@@ -661,9 +673,10 @@ object SimpleRemoteControl {
                 }
 
                 if (currentOnly || onlyUsernameExplicit.isNotBlank()) {
+                    // 与界面「只给当前账号养号」一致：优先本机 active，不看下拉选中
                     val target = onlyUsernameExplicit.ifBlank {
-                        ManualDeviceControl.selectedManualUsername()
-                            .ifBlank { ManualDeviceControl.activeManualUsername() }
+                        ManualDeviceControl.activeManualUsername()
+                            .ifBlank { ManualDeviceControl.selectedManualUsername() }
                     }
                     if (target.isBlank()) {
                         return fail("username_required", "请先选择账号")
@@ -679,6 +692,18 @@ object SimpleRemoteControl {
                             "@$target 不可养号（待活跃或已封禁）",
                         )
                             .put("username", target)
+                            .put("queueSize", 0)
+                            .put("dailyIncubateDurationMin", minutes)
+                            .put("dailyIncubateDurationHours", PrefsStore.getDailyIncubateDurationHours())
+                            .put("count", publishCount)
+                    }
+                    if (!PrefsStore.isManualFirstLoginDone(target)) {
+                        return fail(
+                            "not_ready",
+                            "@$target 未就绪：请先自动登录或确认当前账号已登陆",
+                        )
+                            .put("username", target)
+                            .put("firstLoginDone", false)
                             .put("queueSize", 0)
                             .put("dailyIncubateDurationMin", minutes)
                             .put("dailyIncubateDurationHours", PrefsStore.getDailyIncubateDurationHours())

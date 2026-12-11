@@ -1389,7 +1389,7 @@ object PrefsStore {
 
     /**
      * 运行模式切换时清掉本机任务进度 / 活跃账号标记，避免旧模式账本污染新模式。
-     * 不含 TikTok 应用数据（由协调器 pm clear）。
+     * 不含 TikTok 应用数据（模式切换不 pm clear）；也不清 firstLoginDone（登录态仍在）。
      */
     fun clearControlModeTaskProgress() {
         clearActivateSession(null)
@@ -1415,12 +1415,6 @@ object PrefsStore {
             .remove(KEY_BATCH_COMPLETED)
             .remove(KEY_BATCH_PROCESSED)
             .apply()
-        // 清掉「首次登录已完成」标记：pm clear 后需重新走登录/还原链
-        val editor = prefs.edit()
-        prefs.all.keys
-            .filter { it.startsWith(KEY_MANUAL_FIRST_LOGIN_DONE_PREFIX) }
-            .forEach { editor.remove(it) }
-        editor.apply()
     }
 
     fun getManualAutoSwitchSlotMinutes(): Int =

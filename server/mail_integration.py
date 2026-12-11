@@ -69,10 +69,13 @@ MAIL_TOKEN_REFRESH_TICK_SEC = max(3600, int(os.environ.get("MAIL_TOKEN_REFRESH_T
 MAIL_TOKEN_REFRESH_SKIP_DAYS = max(1, int(os.environ.get("MAIL_TOKEN_REFRESH_SKIP_DAYS", "20")))
 MAIL_TOKEN_REFRESH_SCRIPT = MAIL_MODULE_DIR / "scripts" / "auto-refresh-tokens.js"
 
-# 无需登录的邮箱 API（健康检查）
+# 无需登录的邮箱 API（健康检查 / 外链公开读取）
 MAIL_API_PUBLIC_PATHS = {
     "/api/server_time",
 }
+MAIL_API_PUBLIC_PREFIXES = (
+    "/api/public/",
+)
 
 # 与原 ms-mail-tool-personal 路由保持一致，仅代理邮箱模块相关 API。
 MAIL_API_PREFIXES = (
@@ -90,6 +93,7 @@ MAIL_API_PREFIXES = (
     "/api/database/stats",
     "/api/project/",
     "/api/tk-pending/",
+    "/api/public/",
     "/api/server_time",
 )
 
@@ -101,6 +105,20 @@ def _mail_upstream_base() -> str:
 def _is_mail_api_path(path: str) -> bool:
     normalized = path.split("?", 1)[0].rstrip("/") or "/"
     for prefix in MAIL_API_PREFIXES:
+        base = prefix.rstrip("/")
+        if prefix.endswith("/"):
+            if normalized.startswith(base):
+                return True
+        elif normalized == base or normalized.startswith(base + "/"):
+            return True
+    return False
+
+
+def _is_mail_api_public_path(path: str) -> bool:
+    normalized = path.split("?", 1)[0].rstrip("/") or "/"
+    if normalized in MAIL_API_PUBLIC_PATHS:
+        return True
+    for prefix in MAIL_API_PUBLIC_PREFIXES:
         base = prefix.rstrip("/")
         if prefix.endswith("/"):
             if normalized.startswith(base):
@@ -813,7 +831,7 @@ async def _proxy_to_mail_module(request: Request) -> Response:
         return JSONResponse(status_code=503, content={"code": "503", "error": "Mail module HTTP client not initialized"})
 
     path = request.url.path
-    if path not in MAIL_API_PUBLIC_PATHS:
+    if not _is_mail_api_public_path(path):
         owner, auth_error = _resolve_mail_owner(request)
         if auth_error is not None:
             return auth_error

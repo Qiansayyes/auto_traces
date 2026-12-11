@@ -1148,6 +1148,10 @@ class MainActivity : AppCompatActivity() {
             AppCoordinator.manualStartAutoLogin("手动点击自动登录")
         }
 
+        binding.manualConfirmCurrentLoggedInButton.setOnClickListener {
+            confirmCurrentAccountLoggedIn()
+        }
+
         binding.manualStartGrowthButton.setOnClickListener {
             if (!guardManualTaskReady("涨粉")) return@setOnClickListener
             binding.manualTaskStatusText.text = "已请求开始涨粉"
@@ -1183,16 +1187,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         binding.manualConfirmLoginDoneButton.setOnClickListener {
-            val user = selectedManualUsername().trim().removePrefix("@")
-            if (user.isBlank()) {
-                Toast.makeText(this, "请先选择账号", Toast.LENGTH_SHORT).show()
-                return@setOnClickListener
-            }
-            PrefsStore.setManualSelectedUsername(user)
-            PrefsStore.setManualActiveUsername(user)
-            PrefsStore.setManualFirstLoginDone(user, true)
-            binding.manualTaskStatusText.text = "已手动确认 @$user 已登录：养号/发作品不再拦截（仅本号）"
-            refreshManualAccountStatus()
+            confirmCurrentAccountLoggedIn()
         }
 
         binding.manualPublishCountInput.setText(
@@ -1351,6 +1346,16 @@ class MainActivity : AppCompatActivity() {
                 Toast.makeText(this, "本机尚无当前账号（请先切号/登录）", Toast.LENGTH_SHORT).show()
                 return@setOnClickListener
             }
+            if (!PrefsStore.isManualFirstLoginDone(user)) {
+                Toast.makeText(
+                    this,
+                    "当前 @$user 未就绪：请先点「自动登录」或「当前账号确认已登陆」",
+                    Toast.LENGTH_LONG,
+                ).show()
+                binding.manualTaskStatusText.text =
+                    "当前账号养号被拦：@$user 未就绪（需自动登录或确认已登陆）"
+                return@setOnClickListener
+            }
             val publishCount = syncManualPublishCountFromInput()
             val hours = PrefsStore.parseDailyIncubateDurationHours(
                 binding.manualDailyIncubateDurationMinInput.text?.toString(),
@@ -1373,6 +1378,17 @@ class MainActivity : AppCompatActivity() {
                         this@MainActivity,
                         "@$activeUser 不可养号（待活跃/已封禁，或请先拉取云端账号列表）",
                         Toast.LENGTH_SHORT,
+                    ).show()
+                    setManualTaskButtonsEnabled(true)
+                    return@launch
+                }
+                if (!PrefsStore.isManualFirstLoginDone(activeUser)) {
+                    binding.manualTaskStatusText.text =
+                        "当前账号养号被拦：@$activeUser 未就绪（需自动登录或确认已登陆）"
+                    Toast.makeText(
+                        this@MainActivity,
+                        "当前 @$activeUser 未就绪：请先点「自动登录」或「当前账号确认已登陆」",
+                        Toast.LENGTH_LONG,
                     ).show()
                     setManualTaskButtonsEnabled(true)
                     return@launch
@@ -1528,9 +1544,34 @@ class MainActivity : AppCompatActivity() {
         binding.manualDailyIncubateCurrentButton.isEnabled = !blocked
         binding.manualDailyIncubateStopButton.isEnabled = true
         binding.manualProfileEditButton.isEnabled = canRun
-        // 自动登录：已选账号、尚未就绪时可点（重试无备份自动登录）
+        // 自动登录：按下拉选中号；确认已登陆：优先本机当前号
         val firstDone = statusUser.isNotBlank() && PrefsStore.isManualFirstLoginDone(statusUser)
         binding.manualAutoLoginButton.isEnabled = canRun && !firstDone
+        val confirmUser = ManualDeviceControl.activeManualUsername().ifBlank { statusUser }
+        val confirmDone = confirmUser.isNotBlank() && PrefsStore.isManualFirstLoginDone(confirmUser)
+        val canConfirm = enabled && confirmUser.isNotBlank() && !blocked && !confirmDone
+        binding.manualConfirmCurrentLoggedInButton.isEnabled = canConfirm
+        binding.manualConfirmLoginDoneButton.isEnabled = canConfirm
+    }
+
+    /** 肉眼确认当前号已登录 → 置就绪，无需自动登录即可养号/发作品。 */
+    private fun confirmCurrentAccountLoggedIn() {
+        if (AppCoordinator.isManualSwitchBusy()) {
+            Toast.makeText(this, "切号进行中，请稍候", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val user = AppCoordinator.manualConfirmCurrentAccountLoggedIn("用户点击当前账号确认已登陆")
+        if (user.isNullOrBlank()) {
+            Toast.makeText(this, "请先切号/选择账号后再确认", Toast.LENGTH_SHORT).show()
+            binding.manualTaskStatusText.text = "确认已登陆失败：无当前账号"
+            return
+        }
+        binding.manualTaskStatusText.text =
+            "已确认 @$user 已登陆：养号/发作品无需再点自动登录（仅本号）"
+        Toast.makeText(this, "已确认 @$user 已登陆", Toast.LENGTH_SHORT).show()
+        // prefs 已把 selected/active 对齐到确认号；同步下拉显示，避免仍显示旧选中号
+        revertManualSpinnerToSelected()
+        refreshManualAccountStatus()
     }
 
     /** 多选账号对话框；回调给出勾选的 username 列表（保持列表顺序）。 */

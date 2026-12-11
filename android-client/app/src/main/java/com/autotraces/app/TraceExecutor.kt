@@ -1178,8 +1178,19 @@ class RealTraceExecutor(
         /** 文案屏 OCR「(add) description」定位最多次数。 */
         private const val PUBLISH_POST_ADD_DESCRIPTION_OCR_MAX_PASSES = 5
         private const val PUBLISH_POST_ADD_DESCRIPTION_OCR_RETRY_DELAY_MS = 800L
-        /** 文案屏顶部 Post：bbox 中心 Y ≤ 屏高×本比例视为「屏幕上方」（用于与中部工具栏 Post 区分）。 */
-        private const val PUBLISH_POST_CAPTION_TOP_POST_MAX_CENTER_Y_FRACTION = 0.28f
+        /** 文案输入后点 Location 收起键盘：OCR 定位最多次数。 */
+        private const val PUBLISH_POST_LOCATION_DISMISS_OCR_MAX_PASSES = 5
+        private const val PUBLISH_POST_LOCATION_DISMISS_OCR_RETRY_DELAY_MS = 800L
+        /** 点 Location 后等待键盘收起，再 OCR Done/Post。 */
+        private const val PUBLISH_POST_AFTER_LOCATION_DISMISS_DELAY_MS = 1000L
+        /** 文案屏顶部/底部 Post·Done：边缘带高度占屏高比例（上 ≤ 本值，下 ≥ 1−本值；用于与中部工具栏 Post 区分）。 */
+        private const val PUBLISH_POST_CAPTION_EDGE_ZONE_FRACTION = 0.28f
+        /** 文案屏顶部 Post：bbox 中心 Y ≤ 屏高×本比例视为「屏幕上方」。 */
+        private const val PUBLISH_POST_CAPTION_TOP_POST_MAX_CENTER_Y_FRACTION =
+            PUBLISH_POST_CAPTION_EDGE_ZONE_FRACTION
+        /** 文案屏底部 Done/Post：bbox 中心 Y ≥ 屏高×本比例视为「屏幕下方」（底部 28%）。 */
+        private const val PUBLISH_POST_CAPTION_BOTTOM_ZONE_MIN_CENTER_Y_FRACTION =
+            1f - PUBLISH_POST_CAPTION_EDGE_ZONE_FRACTION
         /** For You 预滑：每累计滑动该次数后做一次底栏 OCR（Home / Profile）。 */
         private const val FOR_YOU_WARMUP_BOTTOM_NAV_CHECK_EVERY_SWIPES = 10
         /** For You 预滑底栏 OCR：单次校验内最多次数。 */
@@ -10979,6 +10990,66 @@ class RealTraceExecutor(
     }
 
     /**
+     * 文案屏 Location 行：用于输入后点击以收起键盘，露出 Done/Post。
+     * 优先严格「Location」；再认含 location（如 Add location）。
+     */
+    private fun findLocationLabelHit(result: Text): StrictLabelHit? {
+        findStrictExactLabelHit(result, "Location")?.let { return it }
+        findLabelHitContainingIgnoreCaseRelaxed(result, "location")?.let { return it }
+        return null
+    }
+
+    /**
+     * 文案已输入后：OCR 点 Location 收起键盘；未命中则失败（由上层决定是否重启）。
+     */
+    private suspend fun publishPostTapLocationToDismissKeyboard(
+        service: Context,
+        alias: String,
+        videoIndex: Int,
+        w: Int,
+        h: Int,
+    ): Boolean {
+        for (pass in 1..PUBLISH_POST_LOCATION_DISMISS_OCR_MAX_PASSES) {
+            if (hardStopOrNull(alias, "发作品 Location OCR")) return false
+            if (pass > 1) delay(PUBLISH_POST_LOCATION_DISMISS_OCR_RETRY_DELAY_MS)
+            val (vision, err) =
+                mlKitRecognizeFullScreen(service, "publish_post_location_dismiss_${videoIndex}_$pass")
+            if (vision == null) {
+                devOp(
+                    alias,
+                    "发作品：Location OCR 第 $pass/${PUBLISH_POST_LOCATION_DISMISS_OCR_MAX_PASSES} 次失败：$err",
+                )
+                if (isMlKitHardStopError(err)) return false
+                continue
+            }
+            devOp(
+                alias,
+                "发作品：Location OCR 第 $pass/${PUBLISH_POST_LOCATION_DISMISS_OCR_MAX_PASSES} 次摘要=" +
+                    buildProfileEditOcrPreview(vision).take(420),
+            )
+            val hit = findLocationLabelHit(vision)
+            if (hit == null) {
+                devOp(
+                    alias,
+                    "发作品：Location OCR 第 $pass/${PUBLISH_POST_LOCATION_DISMISS_OCR_MAX_PASSES} 次未命中",
+                )
+                continue
+            }
+            val tap = coerceTapToScreen(hit.point, w, h)
+            devOp(
+                alias,
+                "发作品 第${videoIndex + 1} 条：OCR 点击 Location 收起键盘 (${tap.x},${tap.y})",
+            )
+            return runSuCommand("input tap ${tap.x} ${tap.y}")
+        }
+        devOp(
+            alias,
+            "发作品：Location 连续 ${PUBLISH_POST_LOCATION_DISMISS_OCR_MAX_PASSES} 次未命中",
+        )
+        return false
+    }
+
+    /**
      * 统一 Next 页结束：同屏见到 description 和/或 drafts（任一带文案屏特征即停，避免误多点 Next）。
      * 进入后仍须 OCR 点 description 再输入。
      */
@@ -11151,7 +11222,7 @@ class RealTraceExecutor(
         return null
     }
 
-    /** Done 布局末次点击为 Next；Post 布局末次点击为顶部 Post。点击后 OCR 仍可见则视为未生效。 */
+    /** Done 布局末次点击为 Next；Post 布局末次点击为顶部/底部 Post。点击后 OCR 仍可见则视为未生效。 */
     private fun publishPostLayoutConfirmControlStillVisible(
         result: Text,
         screenH: Int,
@@ -11161,19 +11232,19 @@ class RealTraceExecutor(
             PublishCaptionConfirmKind.DONE ->
                 findStrictExactLabelHit(result, "Next") != null
             PublishCaptionConfirmKind.POST ->
-                findTopScreenCaptionPostHit(result, screenH) != null
+                findEdgeZoneCaptionPostHit(result, screenH) != null
         }
 
     private fun publishPostLayoutConfirmControlLabel(kind: PublishCaptionConfirmKind): String =
         when (kind) {
             PublishCaptionConfirmKind.DONE -> "Next"
-            PublishCaptionConfirmKind.POST -> "顶部Post"
+            PublishCaptionConfirmKind.POST -> "顶部/底部Post"
         }
 
     /**
      * 两种文案布局在末次点击后的发布完成判定：
      * - Done 布局：点完 Next 后 OCR 不再命中 Next；
-     * - Post 布局：点完顶部 Post 后 OCR 不再命中该 Post。
+     * - Post 布局：点完顶部/底部 Post 后 OCR 不再命中该 Post。
      * 正面信号（底栏≥2 等）仍可作为提前成功的快捷路径。
      */
     private fun evaluatePublishPostLayoutConfirmTapEval(
@@ -11224,20 +11295,21 @@ class RealTraceExecutor(
         return best
     }
 
+    private fun captionConfirmPostTextQualifies(raw: String): Boolean {
+        val low = raw.trim().lowercase(Locale.US)
+        if (!low.contains("post")) return false
+        if (low.contains("post now")) return false
+        if (low.contains("post this")) return false
+        return true
+    }
+
     /** 文案屏顶部发布 Post：文案含 post（忽略大小写）、中心在屏上方；排除 Post Now / Post this…；多命中取最靠上。 */
     private fun findTopScreenCaptionPostHit(result: Text, screenH: Int): StrictLabelHit? {
         val maxCenterY = (screenH * PUBLISH_POST_CAPTION_TOP_POST_MAX_CENTER_Y_FRACTION).toInt()
         var best: StrictLabelHit? = null
         var bestTop = Int.MAX_VALUE
-        fun textQualifies(raw: String): Boolean {
-            val low = raw.trim().lowercase(Locale.US)
-            if (!low.contains("post")) return false
-            if (low.contains("post now")) return false
-            if (low.contains("post this")) return false
-            return true
-        }
         fun consider(text: String, b: Rect) {
-            if (!textQualifies(text)) return
+            if (!captionConfirmPostTextQualifies(text)) return
             if (b.centerY() > maxCenterY) return
             if (b.top <= bestTop) {
                 bestTop = b.top
@@ -11256,11 +11328,79 @@ class RealTraceExecutor(
         return best
     }
 
-    /** 文案确认：优先偏下区域 Done；无 Done 时再认屏幕上方含 post 的 Post（不含 Post Now）。 */
+    /** 文案屏底部发布 Post：文案含 post、中心在底部 28%；排除 Post Now / Post this…；多命中取最靠下。 */
+    private fun findBottomScreenCaptionPostHit(result: Text, screenH: Int): StrictLabelHit? {
+        val minCenterY = (screenH * PUBLISH_POST_CAPTION_BOTTOM_ZONE_MIN_CENTER_Y_FRACTION).toInt()
+        var best: StrictLabelHit? = null
+        var bestCenterY = Int.MIN_VALUE
+        fun consider(text: String, b: Rect) {
+            if (!captionConfirmPostTextQualifies(text)) return
+            val cy = b.centerY()
+            if (cy < minCenterY) return
+            if (cy >= bestCenterY) {
+                bestCenterY = cy
+                best = StrictLabelHit(Point(b.centerX(), cy), b)
+            }
+        }
+        for (block in result.textBlocks) {
+            for (line in block.lines) {
+                for (el in line.elements) {
+                    val b = el.boundingBox ?: continue
+                    consider(el.text, b)
+                }
+                line.boundingBox?.let { consider(line.text, it) }
+            }
+        }
+        return best
+    }
+
+    /** 顶部或底部边缘带内的发布 Post（不含 Post Now / Post this）。 */
+    private fun findEdgeZoneCaptionPostHit(result: Text, screenH: Int): StrictLabelHit? =
+        findTopScreenCaptionPostHit(result, screenH) ?: findBottomScreenCaptionPostHit(result, screenH)
+
+    /** 文案屏底部 Done：严格「Done」且中心在底部 28%；多命中取最靠下。 */
+    private fun findBottomScreenCaptionDoneHit(result: Text, screenH: Int): StrictLabelHit? {
+        val minCenterY = (screenH * PUBLISH_POST_CAPTION_BOTTOM_ZONE_MIN_CENTER_Y_FRACTION).toInt()
+        var best: StrictLabelHit? = null
+        var bestCenterY = Int.MIN_VALUE
+        fun consider(text: String, b: Rect) {
+            if (text.trim() != "Done") return
+            val cy = b.centerY()
+            if (cy < minCenterY) return
+            if (cy >= bestCenterY) {
+                bestCenterY = cy
+                best = StrictLabelHit(Point(b.centerX(), cy), b)
+            }
+        }
+        for (block in result.textBlocks) {
+            for (line in block.lines) {
+                for (el in line.elements) {
+                    val b = el.boundingBox ?: continue
+                    consider(el.text, b)
+                }
+                line.boundingBox?.let { consider(line.text, it) }
+            }
+        }
+        return best
+    }
+
+    private fun captionConfirmPostZoneLabel(hit: StrictLabelHit, screenH: Int): String {
+        val minBottomY = (screenH * PUBLISH_POST_CAPTION_BOTTOM_ZONE_MIN_CENTER_Y_FRACTION).toInt()
+        return if (hit.point.y >= minBottomY) "屏下方含 post" else "屏上方含 post"
+    }
+
+    /**
+     * 文案确认：优先底部 28% Done → 偏下区域 Done → 顶部 Post → 底部 28% Post → 任意 Done
+     * （Post 不含 Post Now）。
+     */
     private fun findPublishCaptionConfirmHit(result: Text, screenH: Int): PublishCaptionConfirmHit? {
+        findBottomScreenCaptionDoneHit(result, screenH)
+            ?.let { return PublishCaptionConfirmHit(PublishCaptionConfirmKind.DONE, it) }
         findTopmostCaptionLabelHit(result, screenH, setOf("Done"))
             ?.let { return PublishCaptionConfirmHit(PublishCaptionConfirmKind.DONE, it) }
         findTopScreenCaptionPostHit(result, screenH)
+            ?.let { return PublishCaptionConfirmHit(PublishCaptionConfirmKind.POST, it) }
+        findBottomScreenCaptionPostHit(result, screenH)
             ?.let { return PublishCaptionConfirmHit(PublishCaptionConfirmKind.POST, it) }
         findStrictExactLabelHit(result, "Done")
             ?.let { return PublishCaptionConfirmHit(PublishCaptionConfirmKind.DONE, it) }
@@ -12748,7 +12888,8 @@ class RealTraceExecutor(
      *    已见 description/drafts 则不再点 Next；点后等 3s 再判，仍见 Next 才补点，
      *    直到出现 description 或 drafts 视为 Next 页结束
      * 4) OCR 点含 description 的输入区 → 输入 comment_texts 随机文案
-     * 5) OCR 定位 Done（偏下）或屏幕上方含 post 的 Post（优先 Done）并点击；点 Done 后再点一次 Next 坐标；点顶部 Post 则跳过后续 Next
+     * 5) 改版后键盘挡住 Done/Post：OCR 点 Location 收起键盘，再 OCR 定位 Done（底部 28%/偏下）或顶部/底部 28% 含 post 的 Post（优先 Done）并点击；
+     *    点 Done 后再点一次 Next 坐标；点顶部/底部 Post 则跳过后续 Next
      * 6) 两种布局末次点击后 OCR 判定发布完成；正面信号可提前完成
      * 7) 仅当日首条且已确认发布成功：可选权限弹窗（Post Now / Only this time×2 / Don't allow / 底部 Cancel）
      */
@@ -12996,8 +13137,16 @@ class RealTraceExecutor(
             devOp(alias, "发作品：文案 input 失败，准备重启 TikTok 后重新发布")
             return publishPostFail(alias, "发作品文案 input", tryRestart = true)
         }
-        devOp(alias, "发作品：文案 input 已执行（phrase len=${phrase.length}），开始 OCR Done/Post")
-        delay(350)
+        // 改版后键盘挡住 Done/Post：先点 Location 收起键盘，再定位确认按钮
+        devOp(
+            alias,
+            "发作品：文案 input 已执行（phrase len=${phrase.length}），OCR 点 Location 收起键盘后再找 Done/Post",
+        )
+        if (!publishPostTapLocationToDismissKeyboard(service, alias, videoIndex, w, h)) {
+            devOp(alias, "发作品：Location OCR/点击失败，准备重启 TikTok 后重新发布")
+            return publishPostFail(alias, "发作品 Location OCR", tryRestart = true)
+        }
+        delay(PUBLISH_POST_AFTER_LOCATION_DISMISS_DELAY_MS)
         val captionConfirmRetryLimit = 4
         var captionConfirmOcrSummary = ""
         var captionConfirm: PublishCaptionConfirmHit? = null
@@ -13022,11 +13171,17 @@ class RealTraceExecutor(
             if (captionConfirm != null) {
                 val label = if (captionConfirm.kind == PublishCaptionConfirmKind.DONE) "Done" else "Post"
                 val hitExtra =
-                    if (captionConfirm.kind == PublishCaptionConfirmKind.POST) {
-                        val r = captionConfirm.hit.rect
-                        "（屏上方含 post，bbox=(${r.left},${r.top})-(${r.right},${r.bottom})）"
-                    } else {
-                        ""
+                    when (captionConfirm.kind) {
+                        PublishCaptionConfirmKind.POST -> {
+                            val r = captionConfirm.hit.rect
+                            val zone = captionConfirmPostZoneLabel(captionConfirm.hit, h)
+                            "（$zone，bbox=(${r.left},${r.top})-(${r.right},${r.bottom})）"
+                        }
+                        PublishCaptionConfirmKind.DONE -> {
+                            val minBottomY =
+                                (h * PUBLISH_POST_CAPTION_BOTTOM_ZONE_MIN_CENTER_Y_FRACTION).toInt()
+                            if (captionConfirm.hit.point.y >= minBottomY) "（底部28% Done）" else ""
+                        }
                     }
                 devOp(
                     alias,
@@ -13082,7 +13237,7 @@ class RealTraceExecutor(
             PublishCaptionConfirmKind.POST -> {
                 devOp(
                     alias,
-                    "发作品：文案屏 Post 已点击（等价 Done+Next+确认 Post），等待 OCR 确认顶部 Post 已消失",
+                    "发作品：文案屏 Post 已点击（等价 Done+Next+确认 Post），等待 OCR 确认顶部/底部 Post 已消失",
                 )
                 delay(800)
             }
@@ -13115,7 +13270,7 @@ class RealTraceExecutor(
                     PublishCaptionConfirmKind.POST -> {
                         devOp(
                             alias,
-                            "发作品：Post 路径第 $confirmAttempt 次补点顶部 Post（${tapConfirm.x},${tapConfirm.y}）",
+                            "发作品：Post 路径第 $confirmAttempt 次补点顶部/底部 Post（${tapConfirm.x},${tapConfirm.y}）",
                         )
                         if (!runSuCommand("input tap ${tapConfirm.x} ${tapConfirm.y}")) return false
                         delay(800)

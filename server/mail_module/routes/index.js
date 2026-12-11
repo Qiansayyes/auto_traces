@@ -55,4 +55,10 @@ router.get("/api/server_time", (ctx) => {
   ctx.body = { code: "200", data: { nowMs: Date.now() } };
 });
 
+// 邮箱外链：管理端生成/轮换（需登录）；公开读取（免登录）
+router.post("/api/accounts/share-link", ...withOwner, controller.accounts_share_link);
+router.post("/api/accounts/share-link/rotate", ...withOwner, controller.accounts_rotate_share_link);
+router.get("/api/public/mailbox/:shareToken", controller.public_mailbox);
+router.all("/api/public/mailbox", controller.public_mailbox);
+
 module.exports = router;

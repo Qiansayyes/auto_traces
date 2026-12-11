@@ -416,6 +416,22 @@
                 android:layout_marginTop="8dp"
                 android:text="自动登录" />
 
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/manualConfirmCurrentLoggedInButton"
+                style="@style/Widget.MaterialComponents.Button.OutlinedButton"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:text="当前账号确认已登陆" />
+
+            <TextView
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="2dp"
+                android:text="肉眼确认 TikTok 已在当前号：点此后无需再点「自动登录」，即可养号/发作品/互点（仅本号就绪标记）。"
+                android:textColor="@android:color/darker_gray"
+                android:textSize="11sp" />
+
             <LinearLayout
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
@@ -844,15 +860,8 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="8dp"
-                    android:text="确认本号已登录" />
-
-                <TextView
-                    android:layout_width="match_parent"
-                    android:layout_height="wrap_content"
-                    android:layout_marginTop="2dp"
-                    android:text="确认本号已登录：手动置当前选中号 isManualFirstLoginDone=true，用于自动登录跑完但标记没落盘、或你肉眼确认已在号上时放行发作品/互点。不改其他号、不改全局逻辑。"
-                    android:textColor="@android:color/darker_gray"
-                    android:textSize="11sp" />
+                    android:text="当前账号确认已登陆（同上方）"
+                    android:visibility="gone" />
 
                 <TextView
                     android:layout_width="match_parent"

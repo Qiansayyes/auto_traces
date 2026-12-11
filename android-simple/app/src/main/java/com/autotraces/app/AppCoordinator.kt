@@ -3575,8 +3575,23 @@ object AppCoordinator {
                             )
                             break
                         }
+                    } else if (!PrefsStore.isManualFirstLoginDone(target)) {
+                        // 单号不切号、也不自动跑登录链；未就绪时发作品会被 ensureLoggedIn 挡下。
+                        LogCenter.op(
+                            alias,
+                            "日常孵化：单号 @$target 未就绪（未自动登录/未确认已登录），已停止",
+                        )
+                        updateRuntime(
+                            localStatus = "online",
+                            lastMessage = "日常孵化：@$target 未就绪，请点「自动登录」或「当前账号确认已登陆」",
+                        )
+                        break
                     } else {
-                        LogCenter.op(alias, "日常孵化：单号 @$target 跳过切号，直接发作品/发后活跃")
+                        // 发作品/互点读的是 selected，不切号时也必须对齐，否则 selected≠active 仍会被未就绪拦住。
+                        PrefsStore.setManualSelectedUsername(target)
+                        PrefsStore.setManualActiveUsername(target)
+                        PrefsStore.setLogContextUsername(target)
+                        LogCenter.op(alias, "日常孵化：单号 @$target 跳过切号，已对齐 selected，直接发作品/发后活跃")
                     }
 
                     val result = runDailyIncubateAccountSession(target, minutes)
@@ -4463,6 +4478,35 @@ object AppCoordinator {
     }
 
     /**
+     * 用户肉眼确认当前账号已在 TikTok 登录：置 isManualFirstLoginDone，
+     * 无需再点「自动登录」即可放行养号/发作品/互点等。
+     * 优先本机 active 号，其次下拉选中号。
+     * @return 已确认的 username；无可用账号时返回 null。
+     */
+    fun manualConfirmCurrentAccountLoggedIn(reason: String = "用户确认当前账号已登录"): String? {
+        if (!ManualDeviceControl.ENABLED) return null
+        val user = ManualDeviceControl.activeManualUsername()
+            .ifBlank { ManualDeviceControl.selectedManualUsername() }
+            .ifBlank {
+                PrefsStore.getManualActiveUsername().orEmpty().trim().removePrefix("@")
+            }
+            .ifBlank {
+                PrefsStore.getManualSelectedUsername().orEmpty().trim().removePrefix("@")
+            }
+        if (user.isBlank()) {
+            LogCenter.op(PrefsStore.getAlias(), "确认已登录：无当前账号")
+            updateRuntime(lastMessage = "确认已登录失败：请先切号/选择账号")
+            return null
+        }
+        markManualAccountReady(user, reason)
+        updateRuntime(
+            localStatus = "online",
+            lastMessage = "已确认 @$user 已登录：养号/发作品无需再点自动登录",
+        )
+        return user
+    }
+
+    /**
      * 任务启动时接受当前下拉账号为本机操作对象（替代已移除的「手动切号完毕」）。
      * 未就绪或不对齐时直接标记就绪，避免额外确认按钮挡住涨粉/引流等。
      */
@@ -4518,7 +4562,13 @@ object AppCoordinator {
         val firstDone = u.isNotBlank() && PrefsStore.isManualFirstLoginDone(u)
         val active = ManualDeviceControl.activeManualUsername()
         val msg = buildString {
-            append(if (firstDone) "已就绪（还原/登录/状态检测完成）" else "未就绪（可下拉切号或直接执行任务）")
+            append(
+                if (firstDone) {
+                    "已就绪（还原/登录/确认已登陆）"
+                } else {
+                    "未就绪（请点「自动登录」或「当前账号确认已登陆」）"
+                },
+            )
             append(" · ")
             if (backups.isNotEmpty()) {
                 append("本机备份：${backups.first().name}")
@@ -5840,17 +5890,16 @@ object AppCoordinator {
     }
 
     /**
-     * 运行模式切换公共收尾：停本机任务、强停并 pm clear 一次 TikTok，成功后再清旧模式进度账本。
-     * 因模式切换无法感知手机当前登录号，用清空数据避免串号/脏进度。
-     * @return true 表示 TikTok 数据已清空且本机旧进度已清；false 表示 pm clear 失败（本机进度保留，模式不变）。
+     * 运行模式切换公共准备：停本机任务，并清旧模式进度账本。
+     * 不 force-stop / 不 pm clear TikTok（保留手机当前登录态与应用数据）。
      */
-    private suspend fun prepareControlModeSwitch(reason: String): Boolean {
+    private suspend fun prepareControlModeSwitch(reason: String) {
         val alias = PrefsStore.getAlias()?.trim().orEmpty()
         PrefsStore.setHardStopRequested(false)
         manuallyPaused = false
         PrefsStore.setTransientPausedForDestructiveOp(false)
 
-        // 停本机进行中的任务协程，避免与 pm clear 打架（此时尚不清账本，失败可回退）
+        // 停本机进行中的任务协程，避免新旧模式任务抢 TikTok
         cancelAutoSwitchBundleRetry()
         pullLoopJob?.cancel()
         pullLoopJob = null
@@ -5885,49 +5934,21 @@ object AppCoordinator {
             batchStreamJob?.cancel()
             batchStreamJob = null
         }
-        // 停掉本机自动切号调度器，但先不清 plan 文件：pm clear 失败时仍可续跑旧计划
         PrefsStore.setManualLocalAutoSwitchEnabled(false)
-        autoSwitchLocalScheduler.stop(clearState = false)
-
-        val pkg = com.autotraces.app.util.Config.TIKTOK_PACKAGE_NAME
-        if (alias.isNotBlank()) {
-            LogCenter.op(alias, "运行模式切换（$reason）：开始清空 TikTok 数据（成功后再清旧进度）")
-        }
-        PrefsStore.setTransientPausedForDestructiveOp(true)
-        forceStopTikTokPackageAndVerify(
-            packageName = pkg,
-            alias = alias,
-            phaseLabel = "模式切换清空",
-            aggressiveForCutSwitch = true,
-        )
-        val clearOk = runExecutorSu("pm clear $pkg")
-        delay(1_200L)
-        PrefsStore.setTransientPausedForDestructiveOp(false)
-        if (!clearOk) {
-            if (alias.isNotBlank()) {
-                LogCenter.op(alias, "运行模式切换（$reason）：pm clear 失败，已中止切换（本机进度保留）")
-            }
-            updateRuntime(lastMessage = "模式切换失败：清空 TikTok 失败")
-            return false
-        }
-
-        // pm clear 成功后才不可逆地清旧模式账本
         autoSwitchLocalScheduler.stop(clearState = true)
         AutoSwitchLedger.clear()
         AutoSwitchAccountActivityTracker.reset()
         AutoSwitchBundleHolder.clear()
         PrefsStore.clearControlModeTaskProgress()
-        ManualDeviceControl.updateCachedAccounts(emptyList())
         if (alias.isNotBlank()) {
-            LogCenter.op(alias, "运行模式切换（$reason）：TikTok 数据已清空，旧模式任务进度已清除")
+            LogCenter.op(alias, "运行模式切换（$reason）：已停本机任务并清除旧模式进度（未 pm clear TikTok）")
         }
-        updateRuntime(lastMessage = "模式切换：已清空 TikTok 与旧进度")
-        return true
+        updateRuntime(lastMessage = "模式切换：已清除旧模式进度")
     }
 
     /**
-     * 切换到云端 client：先清空旧模式进度 + TikTok 数据，再按挑选名单同步参与状态并开启本设备云端自动切号，
-     * 最后关闭本机手动模式 / 本机自治。
+     * 切换到云端 client：先停本机任务并清旧模式进度，再按挑选名单同步参与状态并开启本设备云端自动切号，
+     * 最后关闭本机手动模式 / 本机自治。不 pm clear TikTok。
      */
     suspend fun switchToCloudClientMode(participateUsernames: List<String>): Result<String> {
         val deviceId = PrefsStore.getDeviceId()?.trim().orEmpty()
@@ -5944,9 +5965,7 @@ object AppCoordinator {
             .distinctBy { it.lowercase() }
 
         return runCatching {
-            if (!prepareControlModeSwitch("切换云端模式")) {
-                throw IllegalStateException("清空 TikTok 数据失败（需 root），已中止切换到云端模式")
-            }
+            prepareControlModeSwitch("切换云端模式")
             started.set(true)
 
             // 必须先切出手动模式，再开启云端自动切号 / 投递 enter。
@@ -5961,20 +5980,20 @@ object AppCoordinator {
                 enableDeviceAutoSwitch = participate.isNotEmpty(),
             )
             if (sync.code != 0) {
-                // TikTok/进度已清，无法完整回滚；仅恢复手动标记，避免卡在「本地云端、云端未开」
+                // 旧进度已清，无法完整回滚；仅恢复手动标记，避免卡在「本地云端、云端未开」
                 PrefsStore.setManualControlMode(true)
                 throw IllegalStateException(
                     (sync.msg?.trim().orEmpty().ifBlank { "同步参与名单失败" }) +
-                        "（TikTok 与旧进度已清空，请重试切换或手动拉账号）",
+                        "（旧模式进度已清除，请重试切换或手动拉账号）",
                 )
             }
             val tip = when {
                 participate.isEmpty() ->
-                    "已切换到云端模式（已清空 TikTok/旧进度）；未挑选参与账号，设备云端自动切号未开启"
+                    "已切换到云端模式；未挑选参与账号，设备云端自动切号未开启"
                 participate.size < 2 ->
-                    "已切换到云端模式（已清空 TikTok/旧进度）；参与 ${participate.size} 个账号（云端计划通常需 ≥2 个才续跑自动切号）"
+                    "已切换到云端模式；参与 ${participate.size} 个账号（云端计划通常需 ≥2 个才续跑自动切号）"
                 else ->
-                    "已切换到云端模式（已清空 TikTok/旧进度）；参与自动切号 ${participate.size} 个账号"
+                    "已切换到云端模式；参与自动切号 ${participate.size} 个账号"
             }
             LogCenter.op(
                 alias,
@@ -5996,7 +6015,7 @@ object AppCoordinator {
         }
     }
 
-    /** 切回本机手动：先清空旧模式进度 + TikTok，再关本设备云端自动切号，打开手动模式。 */
+    /** 切回本机手动：先停本机任务并清旧模式进度，再关本设备云端自动切号，打开手动模式。不 pm clear TikTok。 */
     suspend fun switchToManualControlMode(): Result<String> {
         val deviceId = PrefsStore.getDeviceId()?.trim().orEmpty()
         val alias = PrefsStore.getAlias()?.trim().orEmpty()
@@ -6004,9 +6023,7 @@ object AppCoordinator {
             return Result.failure(IllegalStateException("请先绑定设备"))
         }
         return runCatching {
-            if (!prepareControlModeSwitch("切回本机手动")) {
-                throw IllegalStateException("清空 TikTok 数据失败（需 root），已中止切回本机手动")
-            }
+            prepareControlModeSwitch("切回本机手动")
             // participate_usernames=null：只关设备开关，绝不改账号参与标记（避免拉名单失败时把全部标成不参与）
             val sync = ApiService.syncDeviceAssignedAccountsAutoSwitchParticipation(
                 deviceId = deviceId,
@@ -6014,19 +6031,19 @@ object AppCoordinator {
                 participateUsernames = null,
                 enableDeviceAutoSwitch = false,
             )
-            // 无论云端同步成败都先落本机手动：TikTok/进度已清，不能卡在「本地仍云端」。
+            // 无论云端同步成败都先落本机手动，避免卡在「本地仍云端」。
             PrefsStore.setManualControlMode(true)
             PrefsStore.setHardStopRequested(false)
             manuallyPaused = false
             if (sync.code != 0) {
                 val syncMsg = sync.msg?.trim().orEmpty().ifBlank { "关闭云端自动切号失败" }
-                LogCenter.op(alias, "已切回本机手动（本地）；云端关自动切号失败：$syncMsg（TikTok/旧进度已清空）")
+                LogCenter.op(alias, "已切回本机手动（本地）；云端关自动切号失败：$syncMsg")
                 updateRuntime(lastMessage = "已切回本机手动（云端关自动切号失败，请重试或到管理台关闭）")
                 return@runCatching "已切回本机手动模式（本地已切换；云端关自动切号失败：$syncMsg）"
             }
-            LogCenter.op(alias, "已切回本机手动模式（已清空 TikTok/旧进度；云端自动切号已关；账号参与标记保留）")
+            LogCenter.op(alias, "已切回本机手动模式（云端自动切号已关；账号参与标记保留；未 pm clear TikTok）")
             updateRuntime(lastMessage = "已切回本机手动模式")
-            "已切回本机手动模式（已清空 TikTok/旧进度）"
+            "已切回本机手动模式"
         }
     }
 
@@ -9831,10 +9848,13 @@ object AppCoordinator {
         if (ManualDeviceControl.ENABLED) {
             val user = ManualDeviceControl.selectedManualUsername()
             if (user.isBlank() || !PrefsStore.isManualFirstLoginDone(user)) {
-                LogCenter.op(alias, "$taskLabel：手动模式未就绪，请先切号并点击「自动登录」")
+                LogCenter.op(
+                    alias,
+                    "$taskLabel：手动模式未就绪，请先切号并点击「自动登录」或「当前账号确认已登陆」",
+                )
                 return false
             }
-            // 已就绪：不在入口主动跑自动登录；任务中途掉登录也不自动重登，须再点「自动登录」。
+            // 已就绪：不在入口主动跑自动登录；任务中途掉登录也不自动重登，须再点「自动登录」/确认已登录。
             return true
         }
         val expectedUser = AutoSwitchLocalPlanStore.activePublishAccountUsername()
@@ -9884,10 +9904,13 @@ object AppCoordinator {
             val user = expectedUser?.trim().orEmpty()
                 .ifBlank { ManualDeviceControl.selectedManualUsername() }
             if (user.isBlank() || !PrefsStore.isManualFirstLoginDone(user)) {
-                LogCenter.op(alias, "发作品：手动模式未就绪，请先切号并点击「自动登录」")
+                LogCenter.op(
+                    alias,
+                    "发作品：手动模式未就绪，请先切号并点击「自动登录」或「当前账号确认已登陆」",
+                )
                 return false
             }
-            // 已就绪：不在入口主动跑自动登录；中途掉登录须再点「自动登录」。
+            // 已就绪：不在入口主动跑自动登录；中途掉登录须再点「自动登录」/确认已登录。
         } else if (!isAssignedAccountLoggedIn(alias, deviceId, preferredUsername = expectedUser)) {
             when (
                 ensureAccountLoggedInWithRetry(

@@ -221,7 +221,7 @@
                     </template>
                 </el-table-column>
 
-                <el-table-column label="操作" width="330" class-name="desktop-actions-column" label-class-name="desktop-actions-column">
+                <el-table-column label="操作" width="400" class-name="desktop-actions-column" label-class-name="desktop-actions-column">
                     <template #default="scope">
                         <div class="desktop-row-actions">
                             <el-button
@@ -238,6 +238,13 @@
                                 @click.stop="copyLatestVerificationCode(scope.row)"
                             >
                                 复制
+                            </el-button>
+                            <el-button
+                                size="small"
+                                :loading="rowShareLoadingMap[scope.row.email]"
+                                @click.stop="copyExternalShareLink(scope.row)"
+                            >
+                                外链
                             </el-button>
                             <el-button size="small" type="primary" @click.stop="handleEdit(scope.row, scope.$index)">
                                 编辑
@@ -304,6 +311,7 @@
                     <template #dropdown>
                         <el-dropdown-menu>
                             <el-dropdown-item command="copyEmail">复制邮箱</el-dropdown-item>
+                            <el-dropdown-item command="copyShareLink">复制外链</el-dropdown-item>
                             <el-dropdown-item command="edit">编辑</el-dropdown-item>
                             <el-dropdown-item command="delete" divided>删除</el-dropdown-item>
                         </el-dropdown-menu>
@@ -658,6 +666,7 @@ interface Email {
     last_token_error?: string
     last_token_checked_at?: string
     token_access_expires_at?: string
+    share_token?: string
 }
 
 interface SenderOption {
@@ -775,6 +784,11 @@ const handleMobileMoreCommand = (command: string) => {
 
     if (command === 'copyEmail') {
         void copyText(row.email, '邮箱已复制')
+        return
+    }
+
+    if (command === 'copyShareLink') {
+        void copyExternalShareLink(row)
         return
     }
 
@@ -1476,6 +1490,7 @@ const postLoading = ref(false)
 const latestMailMap = ref<Record<string, Post | null>>({})
 const rowRefreshLoadingMap = ref<Record<string, boolean>>({})
 const rowCollectLoadingMap = ref<Record<string, boolean>>({})
+const rowShareLoadingMap = ref<Record<string, boolean>>({})
 const dialogPostLinks = ref<PostLinkDetail[]>([])
 
 const setRowRefreshLoading = (email: string, value: boolean) => {
@@ -1488,6 +1503,13 @@ const setRowRefreshLoading = (email: string, value: boolean) => {
 const setRowCollectLoading = (email: string, value: boolean) => {
     rowCollectLoadingMap.value = {
         ...rowCollectLoadingMap.value,
+        [email]: value
+    }
+}
+
+const setRowShareLoading = (email: string, value: boolean) => {
+    rowShareLoadingMap.value = {
+        ...rowShareLoadingMap.value,
         [email]: value
     }
 }
@@ -2327,6 +2349,65 @@ const copyLatestVerificationCode = async (row: Email) => {
     }
 
     await copyText(latestCode, '最新验证码已复制')
+}
+
+const buildLocalShareUrl = (shareToken: string) => {
+    const token = String(shareToken || '').trim()
+    if (!token) return ''
+    return `${window.location.origin}/api/public/mailbox/${encodeURIComponent(token)}`
+}
+
+const copyExternalShareLink = async (row: Email) => {
+    if (!row?.email) {
+        ElMessage.warning('邮箱无效')
+        return
+    }
+    if (rowShareLoadingMap.value[row.email]) return
+
+    setRowShareLoading(row.email, true)
+    try {
+        const response = await fetch('/api/accounts/share-link', {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json'
+            },
+            body: JSON.stringify({
+                password: toolForm.value.apiPassword,
+                email: row.email
+            })
+        })
+        if (response.status === 401) {
+            throw new Error('请先登录主系统或填写接口密码后再复制外链')
+        }
+        const payload = await response.json()
+        if (!(payload.code === '200' || payload.code === 200)) {
+            throw new Error(payload.error || payload.message || '生成外链失败')
+        }
+
+        const shareToken = String(payload.data?.shareToken || '').trim()
+        const sharePath = String(payload.data?.sharePath || '').trim()
+        const remoteShareUrl = String(payload.data?.shareUrl || '').trim()
+        const shareUrl = buildLocalShareUrl(shareToken)
+            || (sharePath ? `${window.location.origin}${sharePath}` : '')
+            || (remoteShareUrl.startsWith('http') ? remoteShareUrl : '')
+        if (!shareUrl) {
+            throw new Error('未返回外链地址')
+        }
+
+        const index = mailList.value.findIndex(item => isSameEmailRow(item, row))
+        if (index >= 0) {
+            mailList.value[index] = {
+                ...mailList.value[index],
+                share_token: shareToken
+            }
+        }
+
+        await copyText(shareUrl, '外链已复制')
+    } catch (error: any) {
+        ElMessage.error(error?.message || '复制外链失败')
+    } finally {
+        setRowShareLoading(row.email, false)
+    }
 }
 
 const escapeHtml = (value = '') => value

@@ -303,6 +303,7 @@ ensureColumn(accountsDb, 'account_records', 'token_status', "TEXT NOT NULL DEFAU
 ensureColumn(accountsDb, 'account_records', 'last_token_error', "TEXT NOT NULL DEFAULT ''");
 ensureColumn(accountsDb, 'account_records', 'last_token_checked_at', "TEXT NOT NULL DEFAULT ''");
 ensureColumn(accountsDb, 'account_records', 'token_access_expires_at', "TEXT NOT NULL DEFAULT ''");
+ensureColumn(accountsDb, 'account_records', 'share_token', "TEXT NOT NULL DEFAULT ''");
 ensureColumn(accountsDb, 'account_import_batches', 'owner_username', "TEXT NOT NULL DEFAULT ''");
 ensureColumn(mailDb, 'mail_fetch_runs', 'owner_username', "TEXT NOT NULL DEFAULT ''");
 ensureColumn(mailDb, 'project_records', 'owner_username', "TEXT NOT NULL DEFAULT ''");
@@ -310,6 +311,9 @@ ensureColumn(mailDb, 'project_records', 'owner_username', "TEXT NOT NULL DEFAULT
 accountsDb.exec(`
   CREATE INDEX IF NOT EXISTS idx_account_records_token_status ON account_records(token_status);
   CREATE INDEX IF NOT EXISTS idx_account_records_token_checked ON account_records(last_token_checked_at);
+  CREATE UNIQUE INDEX IF NOT EXISTS idx_account_records_share_token
+    ON account_records(share_token)
+    WHERE share_token != '';
 `);
 
 const normalizeTokenStatus = (value = '') => {
@@ -326,7 +330,16 @@ const decorateAccountTokenFields = (row) => {
     last_token_error: row.last_token_error || '',
     last_token_checked_at: row.last_token_checked_at || '',
     token_access_expires_at: row.token_access_expires_at || '',
+    share_token: row.share_token || '',
   };
+};
+
+const generateShareToken = () => crypto.randomBytes(24).toString('hex');
+
+const normalizeShareToken = (value = '') => {
+  const token = String(value || '').trim();
+  if (!/^[A-Za-z0-9_-]{16,128}$/.test(token)) return '';
+  return token;
 };
 
 const decorateProjectRecord = (row) => {
@@ -1287,6 +1300,7 @@ const listAccounts = (options = {}) => {
         ar.last_token_error,
         ar.last_token_checked_at,
         ar.token_access_expires_at,
+        ar.share_token,
         ROW_NUMBER() OVER (
           PARTITION BY lower(ar.email)
           ORDER BY ar.updated_at DESC, ar.imported_at DESC, ar.record_key DESC
@@ -1314,7 +1328,8 @@ const listAccounts = (options = {}) => {
       token_status,
       last_token_error,
       last_token_checked_at,
-      token_access_expires_at
+      token_access_expires_at,
+      share_token
     FROM ranked_accounts
     WHERE row_rank = 1
     ORDER BY email ASC, updated_at DESC
@@ -3320,13 +3335,136 @@ const getAccountByEmail = (email, options = {}) => {
       token_status,
       last_token_error,
       last_token_checked_at,
-      token_access_expires_at
+      token_access_expires_at,
+      share_token
     FROM account_records
     WHERE lower(email) = lower(?) AND status = 'active' AND owner_username = ?
     ORDER BY updated_at DESC
     LIMIT 1
   `).get(accountEmail, ownerUsername) || null;
   return decorateAccountTokenFields(row);
+};
+
+const getAccountByShareToken = (shareToken) => {
+  const token = normalizeShareToken(shareToken);
+  if (!token) return null;
+  const row = accountsDb.prepare(`
+    SELECT
+      record_key,
+      email,
+      password,
+      client_id,
+      refresh_token,
+      raw_line,
+      source,
+      status,
+      imported_at,
+      updated_at,
+      owner_username,
+      token_status,
+      last_token_error,
+      last_token_checked_at,
+      token_access_expires_at,
+      share_token
+    FROM account_records
+    WHERE share_token = ? AND status = 'active'
+    ORDER BY updated_at DESC
+    LIMIT 1
+  `).get(token) || null;
+  return decorateAccountTokenFields(row);
+};
+
+const ensureAccountShareToken = (email, options = {}) => {
+  const { ownerUsername } = resolveOwnerOptions(options);
+  const accountEmail = normalizeEmail(email);
+  if (!accountEmail) {
+    const error = new Error('email is required');
+    error.status = 400;
+    throw error;
+  }
+
+  const existing = getAccountByEmail(accountEmail, { ownerUsername });
+  if (!existing) return null;
+  if (normalizeShareToken(existing.share_token)) {
+    return existing;
+  }
+
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    const shareToken = generateShareToken();
+    try {
+      const result = accountsDb.prepare(`
+        UPDATE account_records
+        SET share_token = ?, updated_at = ?
+        WHERE record_key = ?
+          AND owner_username = ?
+          AND status = 'active'
+          AND (share_token IS NULL OR share_token = '')
+      `).run(shareToken, nowIso(), existing.record_key, ownerUsername);
+
+      if (result.changes > 0) {
+        return {
+          ...existing,
+          share_token: shareToken,
+          updated_at: nowIso(),
+        };
+      }
+
+      const refreshed = getAccountByEmail(accountEmail, { ownerUsername });
+      if (refreshed && normalizeShareToken(refreshed.share_token)) {
+        return refreshed;
+      }
+    } catch (error) {
+      if (!String(error?.message || error || '').includes('UNIQUE')) {
+        throw error;
+      }
+    }
+  }
+
+  const error = new Error('failed to allocate share token');
+  error.status = 500;
+  throw error;
+};
+
+const rotateAccountShareToken = (email, options = {}) => {
+  const { ownerUsername } = resolveOwnerOptions(options);
+  const accountEmail = normalizeEmail(email);
+  if (!accountEmail) {
+    const error = new Error('email is required');
+    error.status = 400;
+    throw error;
+  }
+
+  const existing = getAccountByEmail(accountEmail, { ownerUsername });
+  if (!existing) return null;
+
+  for (let attempt = 0; attempt < 8; attempt += 1) {
+    const shareToken = generateShareToken();
+    try {
+      const result = accountsDb.prepare(`
+        UPDATE account_records
+        SET share_token = ?, updated_at = ?
+        WHERE record_key = ?
+          AND owner_username = ?
+          AND status = 'active'
+      `).run(shareToken, nowIso(), existing.record_key, ownerUsername);
+
+      if (result.changes > 0) {
+        return {
+          ...existing,
+          share_token: shareToken,
+          updated_at: nowIso(),
+        };
+      }
+    } catch (error) {
+      if (!String(error?.message || error || '').includes('UNIQUE')) {
+        throw error;
+      }
+    }
+  }
+
+  const error = new Error('failed to rotate share token');
+  error.status = 500;
+  throw error;
 };
 
 const hasAccountReceivedProjectSender = (project, email) => {
@@ -4118,6 +4256,9 @@ module.exports = {
   listProjectMailboxPools,
   listProjectMarks,
   getAccountByEmail,
+  getAccountByShareToken,
+  ensureAccountShareToken,
+  rotateAccountShareToken,
   getProjectAccountStatus,
   summarizeProjectMailResult,
   recordProjectMailResult,
